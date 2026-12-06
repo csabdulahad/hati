@@ -1,3 +1,20 @@
+v7.0.69-beta
+
++ Transport-independent API execution and native structured responses
++ Dedicated HTTP request handling and JSON serialization
++ Self-contained request data and application-defined execution context
++ Internal-only API registration
++ GET, POST, PUT, PATCH and DELETE invocation shortcuts
++ Standalone API regression tests, real HTTP integration and transport benchmarks
+
+* Shared routing, versioning and authentication lifecycle
+* Response hook failure handling without rerunning failed hooks
+
+- Removed HatiAPIHandler::handle()
+- Removed Response::getJSON() and custom Trunk string serialization
+- Removed implicit HTTP request body access from API instances
+- Internal responses now expose native bodies rather than JSON strings
+
 v5.1.0
 
 + Shomoy has got new functions such as: changeTime, changeDate, dateISO, datetimeISO, timeISO(), datetimeISO8601

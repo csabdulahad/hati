@@ -54,8 +54,9 @@ final class HatiAPIHandler
 	 *     'user' => [
 	 *         'path' => 'user',
 	 *         'handler' => UserAPI::class,
-	 *         'methods' => ['GET' => true, 'POST' => true],
-	 *         'extensions' => ['reset-password' => 'resetPassword']
+	 *         'methods' => ['GET', 'POST'],
+	 *         'extensions' => ['reset-password' => 'resetPassword'],
+	 *         'internal_only' => false
 	 *     ]
 	 * ]
 	 */
@@ -79,53 +80,63 @@ final class HatiAPIHandler
 	}
 	
 	/**
-	 * Handles an API request and returns a response array.
+	 * Handles an HTTP API request and returns a serialized response.
 	 *
-	 * The request starts with values from the native PHP request environment.
-	 * Any values explicitly provided in $request override their corresponding
-	 * native values. Missing fields therefore continue to use native request data.
+	 * Explicit request values override the native HTTP request data.
+	 * Does not emit headers, cookies or body content.
 	 *
-	 * This allows callers to override only selected values, such as the API path
-	 * or request method, while preserving native query params, headers, cookies,
-	 * and the raw request body.
-	 *
-	 * In CLI environments there is no native HTTP request, so the native request
-	 * provides an empty baseline. Internal callers should provide at least the
-	 * API path and request method, along with any other request data they need.
-	 *
-	 * Request array shape:
-	 * [
-	 *     'method' => 'GET|POST|PUT|PATCH|DELETE',
-	 *     'api' => 'v1/user/login?id=10', // when versioning is enabled
-	 *     'params' => [],
-	 *     'headers' => [],
-	 *     'cookies' => [],
-	 *     'body' => null,
-	 *     'raw_body' => null
-	 * ]
-	 *
-	 * Explicitly supplied values replace the corresponding native values.
-	 * For example, passing 'headers' => [] intentionally removes inherited
-	 * native headers for that request.
-	 *
-	 * The handler resolves the registered API route, checks extension functions
-	 * before HTTP verb methods, injects the normalized request data into the API
-	 * class, runs the API lifecycle, and catches Trunk responses.
-	 *
-	 * Returned response array shape:
-	 * [
-	 *     'code' => 200,
-	 *     'headers' => [],
-	 *     'cookies' => [],
-	 *     'body' => ''
-	 * ]
-	 *
-	 * @param ?array $request Optional partial request override. Missing values are
-	 *                        taken from the native request when available.
-	 * @return array Response array containing HTTP status code, headers, cookies,
-	 *               and body.
+	 * @param ?object $context Application-defined execution context.
 	 */
-	public function handle(?array $request = null): array
+	public function handleHttp(array $request = [], ?object $context = null): array
+	{
+		try {
+			$hasBody = array_key_exists('body', $request);
+			
+			$request = array_replace(
+				$this->nativeRequest(),
+				$request
+			);
+			
+			if (!$hasBody && is_string($request['raw_body'])) {
+				$request['body'] = json_decode(
+					$request['raw_body'],
+					true
+				);
+			}
+			
+			$response = $this->dispatch($request, $context, internal: false);
+			
+			if (is_array($response['body'])) {
+				$response['body'] = json_encode(
+					$response['body'],
+					JSON_UNESCAPED_UNICODE |
+					JSON_UNESCAPED_SLASHES |
+					JSON_THROW_ON_ERROR
+				);
+			}
+			
+			return $response;
+		} catch (Throwable $e) {
+			return [
+				'code' => 500,
+				'headers' => [
+					'Content-Type' => 'application/json; charset=utf-8'
+				],
+				'cookies' => [],
+				'body' => '{"response":{"status":"ERROR","msg":"Internal server error","code":"INTERNAL_ERROR"}}'
+			];
+		}
+	}
+	
+	/**
+	 * Executes a registered API using explicitly supplied request data.
+	 *
+	 * Handles routing, version resolution, authentication,
+	 * execution and response finalization.
+	 *
+	 * Returns a native response without emitting HTTP output.
+	 */
+	private function dispatch(array $request, ?object $context, bool $internal): array
 	{
 		$apiInfo = null;
 		
@@ -137,7 +148,7 @@ final class HatiAPIHandler
 			
 			$route = $this->matchRoute($request['api']);
 			
-			if ($route === null) {
+			if ($route === null || (!$internal && $route['internal_only'])) {
 				Trunk::http404(
 					'API not found',
 					'API_NOT_FOUND'
@@ -147,7 +158,9 @@ final class HatiAPIHandler
 			$segments 	= $this->extraSegments($request['api'], $route['path']);
 			$target 	= $this->resolveTarget($route, $segments, $request['method']);
 			
-			$api 			= $this->createAPI($route['handler']);
+			$api = $this->createAPI($route['handler']);
+			$api->setContext($context);
+			
 			$versionContext = $this->resolveVersionContext($api, $versionRequest['requested_version']);
 			$apiInfo 		= $this->buildAPIInfo($versionContext);
 			$response 		= $this->createResponse($apiInfo);
@@ -165,13 +178,8 @@ final class HatiAPIHandler
 			
 			$api->setRequestMethod($request['method']);
 			
-			if (method_exists($api, 'setBody')) {
-				$api->setBody($request['body']);
-			}
-			
-			if (method_exists($api, 'setRawBody')) {
-				$api->setRawBody($request['raw_body']);
-			}
+			$api->setBody($request['body']);
+			$api->setRawBody($request['raw_body']);
 			
 			$api->init();
 			$api->publicMethod();
@@ -202,6 +210,15 @@ final class HatiAPIHandler
 	 * more supported HTTP methods. The handler class must exist, be instantiable, and
 	 * extend {@link HatiAPI}. File-path handlers are not supported.
 	 *
+	 * The optional internal_only property must be a boolean.
+	 * It defaults to false.
+	 *
+	 * Internal-only APIs can be invoked through call(), but
+	 * are not accessible through handleHttp().
+	 *
+	 * Repeated registrations of the same path must have
+	 * matching internal_only configurations.
+	 *
 	 * The `extension` value is optional and may be either a string or an array of
 	 * strings. Extensions are matched as the first path segment after the registered
 	 * API path and take precedence over HTTP verb dispatch.
@@ -219,8 +236,6 @@ final class HatiAPIHandler
 	 * ]
 	 * </code>
 	 *
-	 * This registers:
-	 * With versioning enabled, this registers:
 	 * - GET/POST /v1/user to the get()/post() methods
 	 * - /v1/user/login to login()
 	 * - /v1/user/reset-password to resetPassword()
@@ -272,11 +287,21 @@ final class HatiAPIHandler
 		$methods = $this->normalizeMethods($api['method'] ?? null);
 		$extensions = $this->normalizeExtensions($handlerClass, $api['extension'] ?? null);
 		
+		$internalOnly = array_key_exists('internal_only', $api) ? $api['internal_only'] : false;
+		
+		if (!is_bool($internalOnly)) {
+			Trunk::http500('API-Registry: internal_only must be a boolean');
+		}
+		
 		if (isset($this->apis[$path])) {
 			$existing = $this->apis[$path];
 			
 			if ($existing['handler'] !== $handlerClass) {
 				Trunk::http500('API-Registry: API path already registered with a different handler: ' . $path);
+			}
+			
+			if ($existing['internal_only'] !== $internalOnly) {
+				Trunk::http500('API-Registry: Conflicting internal_only configuration: ' . $path);
 			}
 			
 			$this->apis[$path]['methods'] = array_values(array_unique([
@@ -302,7 +327,8 @@ final class HatiAPIHandler
 			'path' => $path,
 			'handler' => $handlerClass,
 			'methods' => $methods,
-			'extensions' => $extensions
+			'extensions' => $extensions,
+			'internal_only' => $internalOnly
 		];
 		
 		return $this;
@@ -342,11 +368,13 @@ final class HatiAPIHandler
 	 * @param array $cookies Request cookies to inject into the API.
 	 * @param mixed $body Parsed request body value, if available.
 	 * @param ?string $rawBody Raw request body string, if available.
+	 * @param ?object $context Application-defined execution context.
+	 *
 	 * @return array Response array containing HTTP status code, headers, cookies, and body.
 	 */
-	public function call(string $method, string $api, array $params = [], array $headers = [], array $cookies = [], mixed $body = null, ?string $rawBody = null): array
+	public function call(string $method, string $api, array $params = [], array $headers = [], array $cookies = [], mixed $body = null, ?string $rawBody = null, ?object $context = null): array
 	{
-		return $this->handle([
+		return $this->dispatch([
 			'method' => $method,
 			'api' => $api,
 			'params' => $params,
@@ -354,7 +382,87 @@ final class HatiAPIHandler
 			'cookies' => $cookies,
 			'body' => $body,
 			'raw_body' => $rawBody
-		]);
+		], $context, internal: true);
+	}
+	
+	/**
+	 * Invokes a registered API internally using GET.
+	 */
+	public function get(
+		string $api,
+		array $params = [],
+		array $headers = [],
+		array $cookies = [],
+		mixed $body = null,
+		?string $rawBody = null,
+		?object $context = null
+	): array
+	{
+		return $this->call('GET', $api, $params, $headers, $cookies, $body, $rawBody, $context);
+	}
+	
+	/**
+	 * Invokes a registered API internally using POST.
+	 */
+	public function post(
+		string $api,
+		array $params = [],
+		array $headers = [],
+		array $cookies = [],
+		mixed $body = null,
+		?string $rawBody = null,
+		?object $context = null
+	): array
+	{
+		return $this->call('POST', $api, $params, $headers, $cookies, $body, $rawBody, $context);
+	}
+	
+	/**
+	 * Invokes a registered API internally using PUT.
+	 */
+	public function put(
+		string $api,
+		array $params = [],
+		array $headers = [],
+		array $cookies = [],
+		mixed $body = null,
+		?string $rawBody = null,
+		?object $context = null
+	): array
+	{
+		return $this->call('PUT', $api, $params, $headers, $cookies, $body, $rawBody, $context);
+	}
+	
+	/**
+	 * Invokes a registered API internally using PATCH.
+	 */
+	public function patch(
+		string $api,
+		array $params = [],
+		array $headers = [],
+		array $cookies = [],
+		mixed $body = null,
+		?string $rawBody = null,
+		?object $context = null
+	): array
+	{
+		return $this->call('PATCH', $api, $params, $headers, $cookies, $body, $rawBody, $context);
+	}
+	
+	/**
+	 * Invokes a registered API internally using DELETE.
+	 */
+	public function delete(
+		string $api,
+		array $params = [],
+		array $headers = [],
+		array $cookies = [],
+		mixed $body = null,
+		?string $rawBody = null,
+		?object $context = null
+	): array
+	{
+		return $this->call('DELETE', $api, $params, $headers, $cookies, $body, $rawBody, $context);
 	}
 	
 	/**
@@ -392,7 +500,7 @@ final class HatiAPIHandler
 	/**
 	 * Sets the default casting policy for Response objects created by this handler.
 	 *
-	 * This affects responses created inside handle() and run(). Only response-level
+	 * This affects responses created inside dispatch() and run(). Only response-level
 	 * policies are allowed; explicit scalar casts such as CAST_INT, CAST_FLOAT,
 	 * CAST_BOOL, and CAST_STRING remain per-value Response rules.
 	 *
@@ -887,13 +995,8 @@ final class HatiAPIHandler
 		return $map;
 	}
 	
-	private function normalizeRequest(?array $request): array
+	private function normalizeRequest(array $request): array
 	{
-		$request = array_replace(
-			$this->nativeRequest(),
-			$request ?? []
-		);
-		
 		[$api, $apiQueryParams] = $this->splitApiAndQuery($request['api'] ?? '');
 		
 		if ($api === '') {
@@ -984,6 +1087,8 @@ final class HatiAPIHandler
 		$api = $params['api'] ?? null;
 		unset($params['api']);
 		
+		$rawBody = file_get_contents('php://input');
+		
 		return [
 			'method' => Request::method(),
 			'api' => $api,
@@ -991,7 +1096,7 @@ final class HatiAPIHandler
 			'headers' => $this->nativeHeaders(),
 			'cookies' => $_COOKIE ?? [],
 			'body' => null,
-			'raw_body' => file_get_contents('php://input') ?: null
+			'raw_body' => $rawBody === false ? null : $rawBody
 		];
 	}
 	
@@ -1108,24 +1213,45 @@ final class HatiAPIHandler
 				);
 		} catch (Trunk $response) {
 			return $response->toArray();
+		} catch (Throwable $failure) {
+			return $this->internalError($failure, $apiInfo);
 		}
 	}
 	
 	private function internalError(Throwable $e, ?array $apiInfo = null): array
 	{
-		$msg =
-			$this->debug
-			? self::getFullErrorMsg($e)
-			: 'Internal server error';
+		if ($e instanceof ResponseHookException) {
+			return $this->internalErrorWithoutHooks($e, $apiInfo);
+		}
+		
+		$msg = $this->debug ? self::getFullErrorMsg($e) : 'Internal server error';
 		
 		try {
 			$response = $this->createResponse($apiInfo);
 			
-			$response->error(
-				500,
-				$msg,
-				'INTERNAL_ERROR'
-			);
+			$response->error(500, $msg, 'INTERNAL_ERROR');
+		} catch (Trunk $trunk) {
+			return $trunk->toArray();
+		} catch (Throwable $failure) {
+			return $this->internalErrorWithoutHooks($failure, $apiInfo);
+		}
+	}
+	
+	/**
+	 * Builds an emergency error response without application hooks.
+	 */
+	private function internalErrorWithoutHooks(Throwable $e, ?array $apiInfo = null): array
+	{
+		if ($e instanceof ResponseHookException) {
+			$e = $e->getPrevious() ?? $e;
+		}
+		
+		$msg = $this->debug ? self::getFullErrorMsg($e) : 'Internal server error';
+		
+		try {
+			$response = new Response($this->responseCastBehavior, $apiInfo);
+			
+			$response->error(500, $msg, 'INTERNAL_ERROR');
 		} catch (Trunk $trunk) {
 			return $trunk->toArray();
 		}

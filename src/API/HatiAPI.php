@@ -4,7 +4,6 @@ namespace Hati\API;
 
 use Hati\Trunk;
 use Hati\Util\Arr;
-use Hati\Util\Request;
 use Hati\Util\Text;
 use InvalidArgumentException;
 
@@ -24,8 +23,14 @@ abstract class HatiAPI
 	public const string VERSION_DEPRECATED = 'deprecated';
 	public const string VERSION_RETIRED 	= 'retired';
 
-	/** Catches the request body for JSON & raw */
-	private array $reqBody = [];
+	/** Stores the parsed and raw body of the current API invocation. */
+	private array $reqBody = [
+		'json' => null,
+		'raw' => null
+	];
+	
+	/** Application-defined context for the current API invocation. */
+	private readonly ?object $context;
 
 	/** Array containing headers came with the request */
 	protected array $headers = [];
@@ -137,26 +142,19 @@ abstract class HatiAPI
 	}
 
 	/**
-	 * Fetches the request body as either JSON or raw text.
+	 * Returns the request body supplied to the current API invocation.
 	 *
-	 * @param string $as The format the request body to be fetched in.
-	 * @return mixed array for JSON type, string for raw type.
-	 * Otherwise, null is returned.
-	 * */
+	 * Supported formats are 'json' and 'raw'.
+	 */
 	protected final function requestBody(string $as = 'json'): mixed
 	{
 		if (!in_array($as, ['json', 'raw'], true)) {
-			throw new InvalidArgumentException("requestBody() format must be either json or raw");
+			throw new InvalidArgumentException(
+				'requestBody() format must be either json or raw'
+			);
 		}
-
-		if (array_key_exists($as, $this->reqBody)) {
-			return $this->reqBody[$as];
-		}
-
-		$data = Request::body($as);
-		$this->reqBody[$as] = $data;
-
-		return $data;
+		
+		return $this->reqBody[$as];
 	}
 
 	/**
@@ -360,16 +358,29 @@ abstract class HatiAPI
 	
 	public function setBody(mixed $body): void
 	{
-		if ($body !== null) {
-			$this->reqBody['json'] = $body;
-		}
+		$this->reqBody['json'] = $body;
 	}
 	
 	public function setRawBody(?string $rawBody): void
 	{
-		if ($rawBody !== null) {
-			$this->reqBody['raw'] = $rawBody;
-		}
+		$this->reqBody['raw'] = $rawBody;
+	}
+	
+	/**
+	 * Assigns the application-defined execution context.
+	 * Called by the API handler during initialization.
+	 */
+	public final function setContext(?object $context): void
+	{
+		$this->context = $context;
+	}
+	
+	/**
+	 * Returns the context supplied to the current API invocation.
+	 */
+	protected final function context(): ?object
+	{
+		return $this->context ?? null;
 	}
 	
 	public function requestMethod(): string

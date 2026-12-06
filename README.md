@@ -21,7 +21,7 @@ For the currently published package, see [Packagist](https://packagist.org/packa
 composer require rootdata21/hati
 ~~~
 
-To try the unpublished `sqlite` branch, use an explicitly configured Composer VCS repository or a local checkout, rather than assuming Packagist already contains the new API. Do not point production applications at a development branch without testing.
+For unreleased changes, use an explicitly configured Composer VCS repository or a local checkout. Test beta releases and development branches before deploying them.
 
 ## Contents
 
@@ -183,7 +183,11 @@ The pool belongs to a `DBMan` instance. It is **not** a cross-process PHP-FPM co
 
 ## API routing and responses
 
-Hati provides `HatiAPI`, `HatiAPIHandler`, `Response`, and `Trunk`. The current router uses **class-based handlers**, registered on a `HatiAPIHandler` instance.
+Hati provides a transport-independent API execution engine through `HatiAPI`, `HatiAPIHandler`, `Response`, and `Trunk`.
+
+Register an API once and invoke it through HTTP or directly within the application. Both entry points share routing, version resolution, authentication and response finalization.
+
+### Registering an API
 
 ~~~php
 <?php
@@ -199,32 +203,112 @@ final class HelloAPI extends HatiAPI
 	public function get(Response $res): void
 	{
 		$res->add('hello', 'world');
-		$res->reply('Hello from Hati');
+		$res->reply();
 	}
 }
 
 $handler = new HatiAPIHandler();
-
 $handler->register([
 	'path' => 'hello',
-	'method' => 'GET',
-	'handler' => HelloAPI::class
+	'handler' => HelloAPI::class,
+	'method' => ['GET']
 ]);
-
-// Override the request here for a CLI/demo invocation.
-// In a real HTTP entry point, the handler can use the native request.
-$result = $handler->handle([
-	'api' => 'hello',
-	'method' => 'GET'
-]);
-
-http_response_code($result['code']);
-echo $result['body'];
 ~~~
 
-`Response::reply()` finalises a structured response by throwing a controlled `Trunk`, which `HatiAPIHandler` catches. Don't manually catch and swallow it in your API methods.
+### HTTP execution
 
-An actual web front controller should also emit headers and cookies from the handler's result array and implement authentication appropriate to the application.
+~~~php
+$result = $handler->handleHttp();
+~~~
+
+The HTTP adapter reads native request data (including the `api` query parameter for routing) and decodes the JSON request body. Explicit request overrides may be passed by application code.
+
+Structured response bodies are serialized to JSON. Raw string bodies are preserved. The application remains responsible for emitting the returned status code, headers, cookies and body.
+
+### Internal execution
+
+~~~php
+$result = $handler->get('hello');
+
+echo $result['body']['hello'];
+~~~
+
+Internal calls return native PHP data without an HTTP round-trip or JSON serialization. Use `call()`, `get()`, `post()`, `put()`, `patch()`, or `delete()`. All five shortcuts delegate to the same execution engine.
+
+~~~php
+$result = $handler->post(
+	'example',
+	body: ['name' => 'Hati'],
+	context: $context
+);
+~~~
+
+Internal calls do not inherit the surrounding HTTP request's headers, cookies, parameters or body. Parsed and raw bodies can be supplied independently.
+
+### Execution context
+
+An application may supply its own context object to either entry point:
+
+~~~php
+$result = $handler->get('hello', context: $context);
+$result = $handler->handleHttp(context: $context);
+~~~
+
+API implementations access it through `$this->context()`. The reference is assigned once per invocation, but Hati does not make the object's contents immutable. No context is inherited automatically by nested calls.
+
+Hati does not interpret or authenticate the object. Applications must establish trusted context in server-side code and enforce authentication, role checks and business permissions. The existing `init()`, `publicMethod()`, `openAccess()` and `authenticate()` lifecycle remains in place. Providing context does not bypass authentication.
+
+### Internal-only APIs
+
+~~~php
+$handler->register([
+	'path' => 'report',
+	'handler' => ReportAPI::class,
+	'method' => ['GET'],
+	'internal_only' => true
+]);
+~~~
+
+The optional boolean `internal_only` defaults to false and applies to the registered route and its extensions. Internal-only routes return HTTP 404 through `handleHttp()` before API initialization or authentication. They remain callable internally, subject to normal authentication. Conflicting visibility settings on repeated registrations of a path are rejected.
+
+The invocation source is established by the handler entry point, not by client-supplied request data. Applications must not expose an unrestricted external proxy to internal calls.
+
+### Response lifecycle
+
+`Response::reply()` finalizes a response by throwing a controlled `Trunk`, caught by the handler. Do not catch and swallow it in API methods.
+
+The result contains:
+
+- `code`: HTTP status code.
+- `headers`: response headers.
+- `cookies`: response cookies.
+- `body`: a native array or raw string for internal execution, including `run()`; a serialized or raw string for HTTP execution.
+
+Response hooks run before finalization. If a hook throws, Hati returns a controlled 500 response without rerunning the failed hook. Emergency responses may omit hook-provided metadata, headers and cookies.
+
+### Performance
+
+The standalone transport benchmark (`tests/api/benchmark.php`) compares equivalent native responses with JSON encoding and decoding.
+
+Measured on PHP 8.5.0 (Windows), OPcache CLI and JIT disabled, 2,000 iterations per round, nine rounds:
+
+| Records | Native (µs/op) | JSON round-trip (µs/op) | HTTP adapter + decode (µs/op) | Native speedup vs JSON |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 3.33 | 19.22 | 19.36 | 5.76x |
+| 100 | 3.25 | 153.18 | 154.49 | 47.14x |
+| 1,000 | 3.28 | 1,536.17 | 1,539.45 | 468.84x |
+
+These are median times with prebuilt response data and default response casting. They exclude database queries, authentication lookups and network latency. The HTTP adapter is invoked in-process; these are not end-to-end application speedups.
+
+### Breaking changes in 7.0.69-beta
+
+- `HatiAPIHandler::handle()` is replaced by `handleHttp()` for HTTP execution.
+- `Response::getJSON()` and custom `Trunk` string serialization are removed.
+- `Trunk::getBody()` and `Response::toArray()` expose native bodies. Review consumers that previously expected JSON strings.
+- Internal invocation and `run()` return native bodies; do not JSON-decode native arrays.
+- API request bodies are provided by the handler rather than implicitly read from the HTTP environment.
+
+Review application entry points and response emitters before upgrading from earlier beta releases.
 
 ## Other Hati modules
 
@@ -240,7 +324,7 @@ See the corresponding source classes in `src/` for the current public methods. H
 
 ## Upgrading from the original DBProfile
 
-The `sqlite` development branch changes **profile construction**, not the main `Fluent` query API.
+The database profile factory API changes **profile construction**, not the main `Fluent` query API.
 
 **Before (Hati 7.0.66-beta):**
 
@@ -248,7 +332,7 @@ The `sqlite` development branch changes **profile construction**, not the main `
 $profile = new DBProfile($dbName, $dbName, $user, $password, $host, timezone: $timezone);
 ~~~
 
-**After (this branch):**
+**After (Hati 7.0.68-beta and later):**
 
 ~~~php
 $profile = DBProfile::mysql(
@@ -263,9 +347,27 @@ $profile = DBProfile::mysql(
 
 `DBMan::register()`, `DBMan::fluent()`, `Fluent` operations, and existing MySQL SQL remain the same. Review any direct calls to removed MySQL-only `DBProfile` getters.
 
-For ChutoMama, its centralized `App::setupDB()` is expected to require just the profile initialization change. Upgrade and test ChutoMama **separately**; this Hati branch does not modify that repository.
+Upgrade and test dependent applications separately.
 
 ## Tests
+
+### API tests
+
+~~~bash
+php tests/api/run.php
+php tests/api/run.php --http
+~~~
+
+The optional HTTP mode starts a temporary loopback-only PHP server to verify native HTTP request handling, nested invocation isolation and route visibility.
+
+### API benchmarks
+
+~~~bash
+php tests/api/benchmark.php
+php tests/api/benchmark.php --iterations=2000 --rounds=9
+~~~
+
+### Fluent tests
 
 A standalone integration test runner is provided at `tests/fluent/run.php`:
 

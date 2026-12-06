@@ -4,11 +4,10 @@ namespace Hati\API;
 
 use Hati\Trunk;
 use InvalidArgumentException;
-use JsonException;
-use RuntimeException;
+use Throwable;
 
 /**
- * Builds a buffered JSON API response.
+ * Builds a buffered, transport-independent API response.
  *
  * Response stores output data, headers, cookies, and HTTP status code.
  * It does not emit anything directly. Calling reply() finalizes the body
@@ -311,24 +310,10 @@ class Response
 		$this->trunk->addCookies($cookies);
 		return $this;
 	}
-
-	/**
-	 * Returns the response data in JSON format as string
-	 *
-	 * @return string JSON data as string
-	 * */
-	public function getJSON(): string
-	{
-		try {
-			return json_encode($this->output, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-		} catch (JsonException $e) {
-			throw new RuntimeException('Unable to encode JSON: ' . $e->getMessage(), 0, $e);
-		}
-	}
 	
 	public function toArray(): array
 	{
-		$this->trunk->body = $this->getJSON();
+		$this->trunk->body = $this->output;
 		return $this->trunk->toArray();
 	}
 	
@@ -447,7 +432,7 @@ class Response
 		}
 		
 		$this->output['response'] = $response;
-		$this->trunk->body = $this->getJSON();
+		$this->trunk->body = $this->output;
 		
 		throw $this->trunk;
 	}
@@ -602,8 +587,12 @@ class Response
 	
 	private function runResponseHooks(): void
 	{
-		foreach ($this->responseHooks as $hook) {
-			$hook($this);
+		try {
+			foreach ($this->responseHooks as $hook) {
+				$hook($this);
+			}
+		} catch (Throwable $e) {
+			throw new ResponseHookException('Response hook execution failed', 0, $e);
 		}
 	}
 	

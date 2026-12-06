@@ -3,7 +3,6 @@
 namespace Hati;
 
 use Hati\API\Response;
-use JsonException;
 use RuntimeException;
 use Throwable;
 
@@ -26,7 +25,7 @@ class Trunk extends RuntimeException
 	public int $httpStatusCode;
 	public array $headers = [];
 	public array $cookies = [];
-	public ?string $body = null;
+	public array|string|null $body = null;
 	
 	public function __construct(
 		mixed $msg = self::DEFAULT_MSG,
@@ -35,7 +34,7 @@ class Trunk extends RuntimeException
 		?string $responseCode = null,
 		array $headers = [],
 		array $cookies = [],
-		?string $body = null,
+		array|string|null $body = null,
 		int $exceptionCode = 0,
 		?Throwable $previous = null
 	) {
@@ -198,12 +197,11 @@ class Trunk extends RuntimeException
 		return $this->cookies;
 	}
 	
-	public function __toString(): string {
-		return $this->getBody();
-	}
-	
-	public function getBody(): string {
-		return $this->body ?? $this->buildBody();
+	public function getBody(): array|string
+	{
+		return $this->body ?? [
+			'response' => $this->responseObject()
+		];
 	}
 	
 	/**
@@ -352,7 +350,10 @@ class Trunk extends RuntimeException
 	private function normalizedHeaders(): array
 	{
 		if ($this->findHeaderName('Content-Type') === null) {
-			$this->headers['Content-Type'] = 'application/json; charset=utf-8';
+			$this->headers['Content-Type'] =
+				is_array($this->getBody())
+				? 'application/json; charset=utf-8'
+				: 'application/octet-stream';
 		}
 		
 		return $this->headers;
@@ -369,16 +370,6 @@ class Trunk extends RuntimeException
 		}
 		
 		return null;
-	}
-	
-	private function buildBody(): string
-	{
-		try {
-			$data =['response' => $this->responseObject()];
-			return json_encode($data,JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-		} catch (JsonException) {
-			return '{"response":{"status":"ERROR","msg":"Unable to encode error response."}}';
-		}
 	}
 	
 }

@@ -15,6 +15,12 @@ v7.0.69-beta
 - Removed implicit HTTP request body access from API instances
 - Internal responses now expose native bodies rather than JSON strings
 
+- Extended Arr::dotSearch() with an optional default value.
+- Added support for nested stdClass objects in dot searches.
+- Dot searches now distinguish missing paths from explicit null values.
+- Added Arr::dotHas() for checking nested key existence.
+- Preserved existing wildcard and escaped-dot behaviour.
+
 v5.1.0
 
 + Shomoy has got new functions such as: changeTime, changeDate, dateISO, datetimeISO, timeISO(), datetimeISO8601

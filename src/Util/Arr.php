@@ -2,6 +2,7 @@
 
 namespace Hati\Util;
 
+use stdClass;
 use InvalidArgumentException;
 
 /**
@@ -159,28 +160,44 @@ abstract class Arr
 	}
 
 	/**
-	 * Searches an array through dot syntax. Supports
-	 * wildcard searches, like foo.*.bar
+	 * Searches nested arrays and stdClass objects using dot notation.
+	 * Supports wildcard searches, such as foo.*.bar, and escaped dots.
 	 *
-	 * @param string $index The index to get to the value in the array
-	 * @param array $array The array
-	 * @return mixed the value found by the index; otherwise null is returned
+	 * Returns the default value when the path is not found.
+	 * An existing null value is returned as null.
+	 *
+	 * Wildcard searches omit missing and null results, retaining
+	 * the existing single-result behaviour.
 	 */
-	public static function dotSearch(string $index, array $array): mixed
+	public static function dotSearch(string $index, array|stdClass $array, mixed $default = null): mixed
 	{
-		// See https://regex101.com/r/44Ipql/1
-		$segments = preg_split(
-			'/(?<!\\\\)\./',
-			rtrim($index, '* '),
-			0,
-			PREG_SPLIT_NO_EMPTY
+		$segments = preg_split('/(?<!\\\\)\./', rtrim($index, '* '), 0,PREG_SPLIT_NO_EMPTY);
+		
+		$segments = array_map(
+			static fn(string $key): string => str_replace('\.', '.', $key),
+			$segments
 		);
 
-		$segments = array_map(static fn ($key) => str_replace('\.', '.', $key), $segments);
+		$missing = new stdClass();
+		$result = self::_array_search_dot($segments, $array, $missing);
 
-		return self::_array_search_dot($segments, $array);
+		return $result === $missing ? $default : $result;
 	}
 
+	/**
+	 * Determines whether a dot-notation path exists,
+	 * including paths whose value is null.
+	 *
+	 * For wildcard searches, checks whether the search
+	 * produces at least one non-null result.
+	 */
+	public static function dotHas(string $index, array|stdClass $array): bool
+	{
+		$missing = new stdClass();
+		
+		return self::dotSearch($index, $array, $missing) !== $missing;
+	}
+	
 	/**
 	 * Sorts a multidimensional array by its elements values. The array
 	 * columns to be used for sorting are passed as an associative
@@ -358,67 +375,56 @@ abstract class Arr
 	}
 
 	/**
-	 * Used by `dot_array_search` to recursively search the
-	 * array with wildcards.
+	 * Recursively resolves a dot-notation path through arrays and stdClass objects.
+	 * Uses a unique marker to distinguish missing paths from explicit null values.
 	 *
-	 * @param array $indexes
-	 * @param array $array
-	 * @return mixed
-	 * @internal This should not be used on its own.
+	 * @internal
 	 */
-	private static function _array_search_dot(array $indexes, array $array): mixed
+	private static function _array_search_dot(array $indexes, array|stdClass $array, stdClass $missing): mixed
 	{
-		// If index is empty, returns null.
-		if ($indexes === []) {
-			return null;
+		if ($indexes === []) return $missing;
+		
+		if ($array instanceof stdClass) {
+			$array = get_object_vars($array);
 		}
 
-		// Grab the current index
 		$currentIndex = array_shift($indexes);
 
-		if (! isset($array[$currentIndex]) && $currentIndex !== '*') {
-			return null;
-		}
-
-		// Handle Wildcard (*)
+		// Handle wildcard searches.
 		if ($currentIndex === '*') {
 			$answer = [];
 
 			foreach ($array as $value) {
-				if (! is_array($value)) {
-					return null;
+				if (!is_array($value) && !$value instanceof stdClass) {
+					return $missing;
 				}
 
-				$answer[] = self::_array_search_dot($indexes, $value);
+				$answer[] = self::_array_search_dot($indexes, $value, $missing);
 			}
 
-			$answer = array_filter($answer, static fn ($value) => $value !== null);
+			$answer = array_filter(
+				$answer,
+				static fn(mixed $value): bool => $value !== $missing && $value !== null
+			);
 
-			if ($answer !== []) {
-				if (count($answer) === 1) {
-					// If array only has one element, we return that element for BC.
-					return current($answer);
-				}
+			if ($answer === []) return $missing;
 
-				return $answer;
-			}
-
-			return null;
+			return count($answer) === 1 ? current($answer) : $answer;
 		}
 
-		// If this is the last index, make sure to return it now,
-		// and not try to recurse through things.
-		if (empty($indexes)) {
-			return $array[$currentIndex];
+		if (!array_key_exists($currentIndex, $array)) {
+			return $missing;
 		}
 
-		// Do we need to recursively search this value?
-		if (is_array($array[$currentIndex]) && $array[$currentIndex] !== []) {
-			return self::_array_search_dot($indexes, $array[$currentIndex]);
+		$value = $array[$currentIndex];
+
+		if ($indexes === []) return $value;
+		
+		if (!is_array($value) && !$value instanceof stdClass) {
+			return $missing;
 		}
 
-		// Otherwise, not found.
-		return null;
+		return self::_array_search_dot($indexes, $value, $missing);
 	}
 
 }

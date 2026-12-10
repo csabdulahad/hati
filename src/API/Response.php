@@ -14,9 +14,14 @@ use Throwable;
  * and throws Trunk for the top-level handler/emitter.
  *
  * Casting:
- * - Object policy: CAST_DEFAULT or CAST_AUTO.
- * - Single-value methods use optional $castAs.
- * - Map methods use optional $castMap for per-field casting.
+ * - CAST_NONE preserves original PHP types without conversion.
+ * - CAST_AUTO intelligently converts numeric-looking strings.
+ * - A null or omitted $castAs inherits the configured response policy.
+ * - Explicit casting overrides the configured response policy.
+ * - Map methods support per-field casting through $castMap.
+ * - Array values are cast recursively; nulls remain null.
+ * - Custom auto-cast exclusions match field names case-insensitively.
+ * - Exclusions extend built-in protections and do not affect explicit casts.
  */
 class Response
 {
@@ -29,11 +34,11 @@ class Response
 	
 	public const array STATUSES = [self::ERROR, self::WARNING, self::SUCCESS, self::INFO];
 	
-	// response value casting policies
-	public const string CAST_DEFAULT = 'default'; // no casting
-	public const string CAST_AUTO = 'auto';       // smart casting
+	// Response value casting policies
+	public const string CAST_NONE = 'none';
+	public const string CAST_AUTO = 'auto';
 
-	// explicit per-field casting types
+	// Explicit per-field casting types
 	public const string CAST_INT = 'int';
 	public const string CAST_FLOAT = 'float';
 	public const string CAST_BOOL = 'bool';
@@ -61,15 +66,18 @@ class Response
 	
 	private Trunk $trunk;
 	
-	private string $castBehavior = self::CAST_DEFAULT;
+	private string $castBehavior = self::CAST_NONE;
+	
+	/** @var string[] */
+	private array $autoCastExclusions = [];
 	
 	/**
 	 * Creates a response with HTTP 200, SUCCESS status, and the given casting policy.
 	 *
-	 * @param string $castBehavior CAST_DEFAULT or CAST_AUTO.
+	 * @param string $castBehavior CAST_NONE or CAST_AUTO.
 	 * @param ?array $apiInfo Hati-owned API metadata.
 	 */
-	public function __construct(string $castBehavior = self::CAST_DEFAULT, ?array $apiInfo = null)
+	public function __construct(string $castBehavior = self::CAST_NONE, ?array $apiInfo = null)
 	{
 		$this->trunk 	= new Trunk(msg: '', httpStatusCode: 200, status: self::SUCCESS);
 		$this->apiInfo  = $apiInfo;
@@ -440,14 +448,14 @@ class Response
 	/**
 	 * Sets the object-level casting policy.
 	 *
-	 * Only CAST_DEFAULT and CAST_AUTO are allowed. Explicit scalar casts are
+	 * Only CAST_NONE and CAST_AUTO are allowed. Explicit scalar casts are
 	 * per-value rules, not response-wide policies.
 	 *
 	 * @throws InvalidArgumentException If the policy is invalid.
 	 */
 	public function setAutoCasting(string $castBehavior): Response
 	{
-		if (!in_array($castBehavior, [self::CAST_DEFAULT, self::CAST_AUTO], true)) {
+		if (!in_array($castBehavior, [self::CAST_NONE, self::CAST_AUTO], true)) {
 			throw new InvalidArgumentException('Invalid response cast behavior.');
 		}
 		
@@ -459,6 +467,48 @@ class Response
 	public function getAutoCasting(): string
 	{
 		return $this->castBehavior;
+	}
+	
+	/**
+	 * Adds case-insensitive field names excluded from automatic casting.
+	 *
+	 * Exclusions are additive and affect subsequent automatic casting only.
+	 * Explicit casting overrides remain unaffected.
+	 *
+	 * @param string[] $fields Field names to exclude.
+	 */
+	public function addAutoCastExclusions(array $fields): Response
+	{
+		$fields = self::normalizeAutoCastExclusions($fields);
+		
+		$this->autoCastExclusions = array_values(array_unique([
+			...$this->autoCastExclusions,
+			...$fields
+		]));
+		
+		return $this;
+	}
+	
+	/**
+	 * Normalizes custom auto-casting exclusion field names.
+	 *
+	 * @internal Shared by Response and HatiAPIHandler.
+	 * @param string[] $fields
+	 * @return string[]
+	 */
+	public static function normalizeAutoCastExclusions(array $fields): array
+	{
+		$normalized = [];
+		
+		foreach ($fields as $field) {
+			if (!is_string($field) || trim($field) === '') {
+				throw new InvalidArgumentException('Auto-cast exclusion fields must be non-empty strings.');
+			}
+			
+			$normalized[] = strtolower($field);
+		}
+		
+		return array_values(array_unique($normalized));
 	}
 	
 	private function addKey(string $key): void
@@ -489,7 +539,7 @@ class Response
 		$castAs ??= $this->castBehavior;
 		
 		return match ($castAs) {
-			self::CAST_DEFAULT => $value,
+			self::CAST_NONE => $value,
 			self::CAST_AUTO => $this->autoCastValue($value, $key),
 			self::CAST_INT => $this->castDeep($value, fn(mixed $v): ?int => $v === null ? null : (int) $v),
 			self::CAST_FLOAT => $this->castDeep($value, fn(mixed $v): ?float => $v === null ? null : (float) $v),
@@ -534,6 +584,11 @@ class Response
 		$value = trim($value);
 		
 		if ($value === '') {
+			return $raw;
+		}
+		
+		// Preserve application-defined text fields.
+		if ($key !== null && in_array(strtolower($key), $this->autoCastExclusions, true)) {
 			return $raw;
 		}
 		

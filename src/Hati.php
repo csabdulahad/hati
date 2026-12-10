@@ -10,7 +10,7 @@ abstract class Hati
 {
 
 	// version
-	public const string VERSION = '7.0.70-beta';
+	public const string VERSION = '7.0.71-beta';
 	
 	public static function getGlobalFuncPath(): string
 	{

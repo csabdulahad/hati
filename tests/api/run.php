@@ -307,6 +307,202 @@ test('Response: casting policies preserve protected strings', static function ()
 	same($r['body']['flag'], false);
 });
 
+test('Response: explicit CAST_NONE overrides automatic casting', static function (): void {
+	$h = new HatiAPIHandler(responseCastBehavior: Response::CAST_AUTO);
+	
+	$r = $h->run(static function (Response $res): void {
+		$res->add('inherited', '42');
+		$res->add('inherited_null', '42', null);
+		$res->add('preserved', '42', Response::CAST_NONE);
+		
+		$res->add('question', [
+			'id' => 9501,
+			'choice_1' => '0',
+			'choice_2' => '3.50',
+			'choice_3' => null,
+			'is_published' => true
+		], Response::CAST_NONE);
+		
+		$res->reply();
+	});
+	
+	same($r['body']['inherited'], 42);
+	same($r['body']['inherited_null'], 42);
+	same($r['body']['preserved'], '42');
+	same($r['body']['question'], [
+		'id' => 9501,
+		'choice_1' => '0',
+		'choice_2' => '3.50',
+		'choice_3' => null,
+		'is_published' => true
+	]);
+});
+
+test('Response: CAST_NONE is the default policy', static function (): void {
+	$h = new HatiAPIHandler();
+	
+	$r = $h->run(static function (Response $res): void {
+		$res->add('preserved', '42');
+		$res->add('automatic', '42', Response::CAST_AUTO);
+		$res->add('integer', '42', Response::CAST_INT);
+		$res->add('float', '3.50', Response::CAST_FLOAT);
+		$res->add('boolean', 'false', Response::CAST_BOOL);
+		$res->add('string', 42, Response::CAST_STRING);
+		$res->reply();
+	});
+	
+	same($r['body']['preserved'], '42');
+	same($r['body']['automatic'], 42);
+	same($r['body']['integer'], 42);
+	same($r['body']['float'], 3.5);
+	same($r['body']['boolean'], false);
+	same($r['body']['string'], '42');
+});
+
+test('Response: custom auto-cast exclusions match exact field names recursively', static function (): void {
+	$res = new Response(Response::CAST_AUTO);
+	same($res->addAutoCastExclusions(['choice_1', 'SKU']), $res);
+	$res->addAutoCastExclusions(['choice_2', 'sku']);
+	
+	$res->add('questions', [
+		[
+			'id' => '9501',
+			'choice_1' => '0',
+			'CHOICE_2' => '3.50',
+			'choice_3' => null,
+			'choice_10' => '10',
+			'product_sku' => '123',
+			'sku' => '123',
+			'guardian_phone' => '123456'
+		],
+		[
+			'id' => '9502',
+			'choice_1' => 0,
+			'choice_2' => null
+		]
+	]);
+	
+	same($res->getOutput()['questions'], [
+		[
+			'id' => 9501,
+			'choice_1' => '0',
+			'CHOICE_2' => '3.50',
+			'choice_3' => null,
+			'choice_10' => 10,
+			'product_sku' => 123,
+			'sku' => '123',
+			'guardian_phone' => '123456'
+		],
+		[
+			'id' => 9502,
+			'choice_1' => 0,
+			'choice_2' => null
+		]
+	]);
+});
+
+test('Response: exclusions apply only to auto casting and survive reset', static function (): void {
+	$res = new Response(Response::CAST_AUTO);
+	$res->add('before', '42');
+	$res->addAutoCastExclusions(['before', 'choice_1', 'reference', 'items', 'records']);
+	
+	$res->add('choice_1', '42', Response::CAST_INT);
+	$res->addFromMap(['reference' => '3.50'], ['reference' => Response::CAST_FLOAT]);
+	$res->addToMap('question', 'choice_1', '0');
+	$res->addMapToMap('question', ['reference' => '3.50', 'count' => '5']);
+	$res->addToArray('items', '42');
+	$res->add('records', ['count' => '3']);
+	$res->add('preserved', '42', Response::CAST_NONE);
+	
+	same($res->getOutput(), [
+		'before' => 42,
+		'choice_1' => 42,
+		'reference' => 3.5,
+		'question' => ['choice_1' => '0', 'reference' => '3.50', 'count' => 5],
+		'items' => ['42'],
+		'records' => ['count' => 3],
+		'preserved' => '42'
+	]);
+	
+	$res->reset()->add('choice_1', '0');
+	same($res->getOutput(), ['choice_1' => '0']);
+	
+	$res->setAutoCasting(Response::CAST_NONE);
+	$res->add('count', '42', Response::CAST_AUTO);
+	$res->add('reference', '3.50', Response::CAST_AUTO);
+	same($res->getOutput()['count'], 42);
+	same($res->getOutput()['reference'], '3.50');
+});
+
+test('Handler: exclusions propagate to routes and run without leaking response-local rules', static function () use ($a): void {
+	$h = makeHandler();
+	$h->setDefaultResponseCasting(Response::CAST_AUTO);
+	same($h->addAutoCastExclusions(['sku']), $h);
+	$h->addAutoCastExclusions(['reference', 'SKU']);
+	
+	$body = ['SKU' => '42', 'reference' => '3.50', 'count' => '5'];
+	$expected = ['SKU' => '42', 'reference' => '3.50', 'count' => 5];
+	$native = $h->post('probe', body: $body, context: $a);
+	$http = http($h, 'POST', 'probe', ['body' => $body], $a);
+	
+	same($native['code'], 200);
+	same($native['body']['parsed'], $expected);
+	same(decoded($http)['parsed'], $expected);
+	
+	$first = $h->run(static function (Response $res): void {
+		$res->addAutoCastExclusions(['local']);
+		$res->addFromMap(['sku' => '42', 'reference' => '3.50', 'local' => '7'])->reply();
+	});
+	
+	same($first['body']['sku'], '42');
+	same($first['body']['reference'], '3.50');
+	same($first['body']['local'], '7');
+	
+	$second = $h->run(static function (Response $res): void {
+		$res->addFromMap(['sku' => '42', 'local' => '7'])->reply();
+	});
+	
+	same($second['body']['sku'], '42');
+	same($second['body']['local'], 7);
+	
+	$other = new HatiAPIHandler(responseCastBehavior: Response::CAST_AUTO);
+	$result = $other->run(static function (Response $res): void {
+		$res->add('sku', '42')->reply();
+	});
+	
+	same($result['body']['sku'], 42);
+});
+
+test('Response and Handler: invalid exclusion fields are rejected atomically', static function (): void {
+	$res = new Response(Response::CAST_AUTO);
+	$h = new HatiAPIHandler(responseCastBehavior: Response::CAST_AUTO);
+	
+	foreach ([$res, $h] as $target) {
+		foreach ([null, 42, false, [], '', '   '] as $invalid) {
+			$rejected = false;
+			
+			try {
+				$target->addAutoCastExclusions(['temporary', $invalid]);
+			} catch (InvalidArgumentException) {
+				$rejected = true;
+			}
+			
+			same($rejected, true);
+		}
+		
+		$target->addAutoCastExclusions([]);
+	}
+	
+	$res->add('temporary', '42');
+	same($res->getOutput()['temporary'], 42);
+	
+	$result = $h->run(static function (Response $res): void {
+		$res->add('temporary', '42')->reply();
+	});
+	
+	same($result['body']['temporary'], 42);
+});
+
 test('Transport: native execution never invokes JSON serialization', static function () use ($handler): void {
 	$p = new SerializationProbe();
 	$r = $handler->get('serialize', context: $p);

@@ -96,7 +96,7 @@ if ($iterations === false || $rounds === false) {
 	exit(1);
 }
 
-$handler = new HatiAPIHandler(false, Response::CAST_DEFAULT);
+$handler = new HatiAPIHandler(false, Response::CAST_NONE);
 $handler->register([
 	'path' => 'benchmark',
 	'handler' => BenchmarkAPI::class,

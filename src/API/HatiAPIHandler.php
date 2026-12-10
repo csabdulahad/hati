@@ -38,7 +38,10 @@ final class HatiAPIHandler
 	private ?string $maxApiVersion = null;
 	
 	// default casting policy for Response objects created by the handler
-	private string $responseCastBehavior = Response::CAST_DEFAULT;
+	private string $responseCastBehavior = Response::CAST_NONE;
+	
+	/** @var string[] */
+	private array $autoCastExclusions = [];
 	
 	/**
 	 * Hooks attached to every Response created by this handler.
@@ -71,9 +74,9 @@ final class HatiAPIHandler
 	 *
 	 * @param bool $debug Whether implementation errors should expose detailed debug information.
 	 * @param string $responseCastBehavior Default Response casting policy.
-	 *                                     Allowed: Response::CAST_DEFAULT, Response::CAST_AUTO.
+	 *                                     Allowed: Response::CAST_NONE, Response::CAST_AUTO.
 	 */
-	public function __construct(bool $debug = false, string $responseCastBehavior = Response::CAST_DEFAULT)
+	public function __construct(bool $debug = false, string $responseCastBehavior = Response::CAST_NONE)
 	{
 		$this->debug = $debug;
 		$this->setDefaultResponseCasting($responseCastBehavior);
@@ -504,14 +507,14 @@ final class HatiAPIHandler
 	 * policies are allowed; explicit scalar casts such as CAST_INT, CAST_FLOAT,
 	 * CAST_BOOL, and CAST_STRING remain per-value Response rules.
 	 *
-	 * @param string $responseCastBehavior Response::CAST_DEFAULT or Response::CAST_AUTO.
+	 * @param string $responseCastBehavior Response::CAST_NONE or Response::CAST_AUTO.
 	 * @return HatiAPIHandler
 	 *
 	 * @throws InvalidArgumentException If the casting policy is invalid.
 	 */
 	public function setDefaultResponseCasting(string $responseCastBehavior): HatiAPIHandler
 	{
-		if (!in_array($responseCastBehavior, [Response::CAST_DEFAULT, Response::CAST_AUTO], true)) {
+		if (!in_array($responseCastBehavior, [Response::CAST_NONE, Response::CAST_AUTO], true)) {
 			throw new InvalidArgumentException('Invalid response cast behavior.');
 		}
 		
@@ -540,6 +543,25 @@ final class HatiAPIHandler
 	public function getDefaultResponseCasting(): string
 	{
 		return $this->responseCastBehavior;
+	}
+	
+	/**
+	 * Adds automatic casting exclusions to every newly created Response.
+	 *
+	 * Existing built-in exclusions remain effective.
+	 *
+	 * @param string[] $fields Field names to exclude.
+	 */
+	public function addAutoCastExclusions(array $fields): HatiAPIHandler
+	{
+		$fields = Response::normalizeAutoCastExclusions($fields);
+		
+		$this->autoCastExclusions = array_values(array_unique([
+			...$this->autoCastExclusions,
+			...$fields
+		]));
+		
+		return $this;
 	}
 	
 	private static function getFullErrorMsg(Throwable $e): string
@@ -1251,6 +1273,10 @@ final class HatiAPIHandler
 		try {
 			$response = new Response($this->responseCastBehavior, $apiInfo);
 			
+			if ($this->autoCastExclusions !== []) {
+				$response->addAutoCastExclusions($this->autoCastExclusions);
+			}
+			
 			$response->error(500, $msg, 'INTERNAL_ERROR');
 		} catch (Trunk $trunk) {
 			return $trunk->toArray();
@@ -1293,6 +1319,10 @@ final class HatiAPIHandler
 	private function createResponse(?array $apiInfo = null): Response
 	{
 		$response = new Response($this->responseCastBehavior, $apiInfo);
+		
+		if ($this->autoCastExclusions !== []) {
+			$response->addAutoCastExclusions($this->autoCastExclusions);
+		}
 		
 		foreach ($this->responseHooks as $hook) {
 			$response->addResponseHook($hook);
